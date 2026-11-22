@@ -14,6 +14,10 @@ opencv-python>=4.10.0
 # --- Segmentacja YOLOv8 (detector.py; trening: yolo train ... wg PLAN.md) ---
 ultralytics>=8.4.0
 
+# --- Szybszy model na Raspberry Pi (opcjonalnie) ---
+# Eksport do NCNN (doinstaluje pakiet ncnn); detector.py uzyje go automatycznie:
+#   .venv/bin/yolo export model=models/pig_seg_best.pt format=ncnn imgsz=640
+
 # --- Kamera OAK / Luxonis DepthAI (live.py, kalibracja.py, waga.py) ---
 depthai>=3.7.0
 

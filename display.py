@@ -128,7 +128,7 @@ def compose_portrait(
     # Waga do paska: wynik sesji albo biezacy odczyt
     kg = weight_kg
     if kg is None and result is not None:
-        kg = float(result.get("mean", result.get("median", 0.0)))
+        kg = float(result.get("median", result.get("mean", 0.0)))
 
     rotated = rotate_camera_90(camera_frame)
     top = fit_camera(rotated)

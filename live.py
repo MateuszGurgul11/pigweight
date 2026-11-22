@@ -35,6 +35,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -70,6 +71,7 @@ def take_signals() -> tuple[bool, bool]:
 import cv2
 import numpy as np
 
+import detector
 from detector import detect_best_pig, estimate_weight, scale_for_width, WeightSmoother
 from display import SCREEN_H, SCREEN_W, compose_portrait
 
@@ -92,6 +94,12 @@ except ValueError:
 # Czas trwania faz sekwencji wazenia [s] — do wyregulowania (3 lub 5 s)
 CALIBRATE_DURATION_S = 1.0
 MEASURE_DURATION_S = 3.0
+# Pomiar trwa co najmniej MEASURE_DURATION_S; jesli siec zdazyla dac mniej niz
+# MIN_MEASUREMENTS wynikow (wolne Pi), jest przedluzany do MEASURE_MAX_S
+MIN_MEASUREMENTS = 5
+MEASURE_MAX_S = 8.0
+# Mapa glebi probkowana co DEPTH_STEP piksel (podloga = 1 liczba, pelna mapa zbedna)
+DEPTH_STEP = 4
 
 # Sanity-check kalibracji: odrzuc pomiar podlogi rozny o >25% od zapisanego
 MAX_HEIGHT_DEVIATION = 0.25
@@ -174,12 +182,13 @@ def estimate_floor_cm(depth_frame: np.ndarray) -> float | None:
     a potem mediane pikseli w oknie ±5 cm wokol niego — dzieki temu
     swinia (blizej kamery) nie zaklamuje pomiaru.
     """
-    valid = depth_frame[depth_frame > 0]
-    if len(valid) < 500:
+    sub = depth_frame[::DEPTH_STEP, ::DEPTH_STEP]
+    valid = sub[sub > 0]
+    if len(valid) < 500 // (DEPTH_STEP * DEPTH_STEP):
         return None
     p95 = float(np.percentile(valid, 95))
     floor_px = valid[np.abs(valid.astype(np.float64) - p95) < 50.0]  # ±5 cm
-    if len(floor_px) < 100:
+    if len(floor_px) < 100 // (DEPTH_STEP * DEPTH_STEP):
         return None
     return float(np.median(floor_px)) / 10.0
 
@@ -198,6 +207,61 @@ def summarize_weights(weights: list[float]) -> dict | None:
     }
 
 
+class DetectionWorker:
+    """
+    Siec neuronowa w osobnym watku. Petla kamery tylko podaje najnowsza klatke
+    i odbiera gotowe wyniki, wiec podglad i odczyt kolejek DepthAI nie staja,
+    gdy YOLO liczy (na Pi kilkaset ms na klatke).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._job: tuple | None = None       # (seq, frame, scale)
+        self._result: tuple | None = None    # (seq, best, all_pigs, source, error_text)
+        self._busy = False
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, name="detekcja", daemon=True)
+        self._thread.start()
+
+    def submit(self, seq: int, frame: np.ndarray, scale: float) -> bool:
+        """Zleca detekcje, jesli watek jest wolny. False = zajety (klatka pominieta)."""
+        with self._lock:
+            if self._busy or self._job is not None:
+                return False
+            self._job = (seq, frame.copy(), scale)
+        self._wake.set()
+        return True
+
+    def take_result(self) -> tuple | None:
+        with self._lock:
+            r, self._result = self._result, None
+        return r
+
+    def stop(self) -> None:
+        self._stop = True
+        self._wake.set()
+
+    def _run(self) -> None:
+        while not self._stop:
+            self._wake.wait(0.5)
+            self._wake.clear()
+            with self._lock:
+                job, self._job = self._job, None
+                self._busy = job is not None
+            if job is None:
+                continue
+            seq, frame, scale = job
+            try:
+                best, all_pigs, source = detect_best_pig(frame, scale)
+                err = None
+            except Exception:  # noqa: BLE001 — blad sieci nie moze ubic watku
+                best, all_pigs, source, err = None, [], "blad", traceback.format_exc()
+            with self._lock:
+                self._result = (seq, best, all_pigs, source, err)
+                self._busy = False
+
+
 class WeighingSession:
     """Maszyna stanow sekwencji wazenia — wspolna dla kamery i wideo."""
 
@@ -214,6 +278,9 @@ class WeighingSession:
             self.scale = scale_for_width(self.cal, RGB_W)
 
         self.smoother = WeightSmoother(window=30, sigma=2.0)
+        self.worker = DetectionWorker()
+        self.seq = 0                          # numer sekwencji — stare wyniki watku sa odrzucane
+        self.overlay: tuple | None = None     # (best, all_pigs) ostatniej detekcji do rysowania
         self.state = STATE_IDLE
         self.state_started = 0.0
         self.session_weights: list[float] = []
@@ -230,6 +297,8 @@ class WeighingSession:
         )
 
     def start(self) -> None:
+        self.seq += 1
+        self.overlay = None
         self.smoother.clear()
         self.session_weights = []
         self.floor_samples = []
@@ -244,6 +313,8 @@ class WeighingSession:
         """Przerwanie (wlacznik -> O): powrot do spoczynku bez wyniku."""
         if self.state in (STATE_CALIBRATING, STATE_MEASURING):
             print(">>> Wazenie przerwane")
+        self.seq += 1
+        self.overlay = None
         self.smoother.clear()
         self.session_weights = []
         self.floor_samples = []
@@ -311,7 +382,9 @@ class WeighingSession:
             self.state_started = now
             elapsed = 0.0
             print(">>> Wazenie...")
-        elif self.state == STATE_MEASURING and elapsed >= MEASURE_DURATION_S:
+        elif self.state == STATE_MEASURING and elapsed >= MEASURE_DURATION_S and (
+            len(self.session_weights) >= MIN_MEASUREMENTS or elapsed >= MEASURE_MAX_S
+        ):
             self.result = summarize_weights(self.session_weights)
             self.state = STATE_RESULT
             if self.result is None:
@@ -336,32 +409,46 @@ class WeighingSession:
         else:
             self._ui_remaining = 0.0
 
-        detecting = self.state in (STATE_CALIBRATING, STATE_MEASURING)
+        # Siec liczy tylko w fazie pomiaru, w osobnym watku (kalibracja = sama glebia)
+        if self.state == STATE_MEASURING:
+            self.worker.submit(self.seq, frame, self.scale)
+        r = self.worker.take_result()
+        if r is not None and r[0] == self.seq and self.state == STATE_MEASURING:
+            self._handle_detection(r, now)
 
-        if detecting:
-            best, all_pigs, source = detect_best_pig(frame, self.scale)
-
+        # Ostatnia detekcja na biezacym podgladzie (kontur moze byc o klatke-dwie starszy)
+        if self.overlay is not None and self.state in (STATE_MEASURING, STATE_RESULT):
+            best, all_pigs = self.overlay
             for m in all_pigs:
                 color = (0, 255, 0) if m is best else (0, 200, 255)
                 thickness = 3 if m is best else 1
                 cv2.drawContours(frame, [m["contour"]], -1, color, thickness)
-
             if best is not None:
-                raw_kg = estimate_weight(best, self.coeffs)
-                smooth_kg = self.smoother.add(raw_kg)
-                self.live_weight_kg = smooth_kg
-                if self.state == STATE_MEASURING:
-                    self.session_weights.append(smooth_kg)
-
                 cv2.line(frame, best["axis_p1"], best["axis_p2"], (0, 0, 255), 2)
                 cv2.line(frame, best["width_p1"], best["width_p2"], (255, 0, 0), 2)
 
-                if now - self.last_print >= 1.0:
-                    print(f"Waga: {smooth_kg:.1f} kg | L={best['length_cm']}cm W={best['width_cm']}cm A={best['area_cm2']}cm2 | swinie={len(all_pigs)} [{source}]")
-                    self.last_print = now
-
         if self.state == STATE_RESULT and self.result is not None:
-            self.live_weight_kg = float(self.result["mean"])
+            # mediana — odporna na pojedyncze klatki z ucieta / sklejona swinia
+            self.live_weight_kg = float(self.result["median"])
+
+    def _handle_detection(self, r: tuple, now: float) -> None:
+        """Wynik z watku detekcji: wygladzanie, lista wynikow sesji, log."""
+        _, best, all_pigs, source, err = r
+        if err is not None:
+            if now - self._last_error_log >= ERROR_LOG_INTERVAL_S:
+                print(f"\n!!! BLAD (detekcja) {time.strftime('%Y-%m-%dT%H:%M:%S')}\n{err}", flush=True)
+                self._last_error_log = now
+            return
+        self.overlay = (best, all_pigs)
+        if best is None:
+            return
+        raw_kg = estimate_weight(best, self.coeffs)
+        smooth_kg = self.smoother.add(raw_kg)
+        self.live_weight_kg = smooth_kg
+        self.session_weights.append(smooth_kg)
+        if now - self.last_print >= 1.0:
+            print(f"Waga: {smooth_kg:.1f} kg | L={best['length_cm']}cm W={best['width_cm']}cm A={best['area_cm2']}cm2 | swinie={len(all_pigs)} [{source}]")
+            self.last_print = now
 
     def safe_update(self, frame: np.ndarray, depth_frame: np.ndarray | None = None) -> np.ndarray:
         """update() + ekran; wyjatek przerywa wazenie zamiast ubijac program."""
@@ -496,6 +583,7 @@ def run_camera() -> bool:
         print(">>> Pipeline OAK-D zatrzymany")
         return False
     finally:
+        session.worker.stop()
         cv2.destroyAllWindows()
 
 
@@ -542,6 +630,7 @@ def run_video(path: str) -> bool:
 
             cv2.imshow(WINDOW, session.safe_update(frame, depth_frame=None))
     finally:
+        session.worker.stop()
         cap.release()
         cv2.destroyAllWindows()
 
@@ -573,8 +662,44 @@ def show_error_screen(msg: str, seconds: float) -> bool:
         return False
 
 
+def show_message_screen(lines: list[str]) -> None:
+    """Pojedynczy ekran z komunikatem (np. ladowanie modelu)."""
+    try:
+        setup_monitor_window()
+        canvas = np.zeros((SCREEN_H, SCREEN_W, 3), dtype=np.uint8)
+        for i, txt in enumerate(lines):
+            cv2.putText(canvas, txt, (24, 460 + i * 50), cv2.FONT_HERSHEY_SIMPLEX,
+                        1.0 if i == 0 else 0.7, (220, 220, 220), 2, cv2.LINE_AA)
+        cv2.imshow(WINDOW, frame_for_monitor(canvas))
+        cv2.waitKey(1)
+    except Exception:  # noqa: BLE001 — brak ekranu nie blokuje startu
+        log_exception("ekran komunikatu")
+
+
+def warmup_model() -> None:
+    """
+    Ladowanie sieci i pierwsza inferencja przy starcie programu.
+    Bez tego pierwsze nacisniecie spustu zamrazalo ekran na kilka-kilkanascie
+    sekund (import ultralytics + model + inicjalizacja), co zjadalo cala
+    kalibracje i pomiar.
+    """
+    show_message_screen(["Ladowanie modelu...", "chwila, tylko przy starcie"])
+    try:
+        try:
+            import torch
+            # jeden rdzen zostaje dla petli kamery i ekranu
+            torch.set_num_threads(max(1, (os.cpu_count() or 4) - 1))
+        except ImportError:
+            pass
+        dt = detector.warmup()
+        print(f">>> Model gotowy ({dt:.1f} s)", flush=True)
+    except Exception:  # noqa: BLE001 — brak modelu: program dziala, blad wyjdzie przy pomiarze
+        log_exception("ladowanie modelu")
+
+
 def main() -> None:
     """Uruchamia zrodlo obrazu; po bledzie pokazuje komunikat i startuje od nowa."""
+    warmup_model()
     restarts = 0
     while True:
         try:

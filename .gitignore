@@ -23,6 +23,7 @@ dist-ssr/
 **/training/datasets/PigRGB-Weight/
 **/models/*.pt
 **/models/*.onnx
+**/models/*_ncnn_model/
 
 # Roboflow — duże eksporty obrazów i etykiet
 **/roboflow/train/

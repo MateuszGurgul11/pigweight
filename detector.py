@@ -3,7 +3,7 @@ Detekcja i pomiar swini.
 
 Segmentacja: YOLOv8n-seg (models/pig_seg_best.pt)
 Fallback:    Otsu threshold (jesli YOLO nic nie znajdzie)
-Pomiary:     PCA na masce -> dlugosc, szerokosc, pole
+Pomiary:     PCA z momentow konturu -> dlugosc, szerokosc, pole
 Waga:        formula empiryczna (area / volume / combined)
 Wygładzanie: mediana w oknie + filtr sigma (WeightSmoother)
 """
@@ -18,6 +18,11 @@ import numpy as np
 
 # ── Stale ──────────────────────────────────────────────────────────────────
 MODEL_PATH = Path(os.path.abspath(__file__)).parent / "models" / "pig_seg_best.pt"
+# Model wyeksportowany do NCNN (szybszy na CPU ARM / Raspberry Pi) — uzywany, jesli istnieje:
+#   yolo export model=models/pig_seg_best.pt format=ncnn imgsz=640
+NCNN_MODEL_DIR = MODEL_PATH.parent / "pig_seg_best_ncnn_model"
+YOLO_IMGSZ = 640
+OTSU_WIDTH = 640           # Otsu liczony na pomniejszonym obrazie (szybciej)
 MIN_CONTOUR_AREA_PX = 2000
 YOLO_CONF = 0.25          # prog pewnosci detekcji
 CALIB_REF_WIDTH_DEFAULT = 1920  # kalibracja.py liczy skale dla 1920x1080
@@ -40,6 +45,11 @@ _yolo_model = None
 def _get_model():
     global _yolo_model
     if _yolo_model is None:
+        if NCNN_MODEL_DIR.is_dir():
+            from ultralytics import YOLO
+            print(f"Ladowanie modelu YOLO (NCNN): {NCNN_MODEL_DIR}")
+            _yolo_model = YOLO(str(NCNN_MODEL_DIR), task="segment")
+            return _yolo_model
         if not MODEL_PATH.is_file():
             raise FileNotFoundError(
                 f"Brak modelu YOLO: {MODEL_PATH}\n"
@@ -53,6 +63,19 @@ def _get_model():
     return _yolo_model
 
 
+def warmup() -> float:
+    """
+    Laduje model i robi pierwsza (najwolniejsza) inferencje na pustym obrazie.
+    Wolac przy starcie programu — inaczej pierwsze wazenie zamraza ekran
+    na kilka-kilkanascie sekund. Zwraca czas [s].
+    """
+    import time
+    t0 = time.perf_counter()
+    model = _get_model()
+    model(np.zeros((720, 1280, 3), dtype=np.uint8), verbose=False, conf=YOLO_CONF, imgsz=YOLO_IMGSZ)
+    return time.perf_counter() - t0
+
+
 def _contour_mask(contour: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
     """Maska wypelniona tylko danym konturem — PCA liczy sie z jednej swini."""
     mask = np.zeros(shape[:2], dtype=np.uint8)
@@ -60,25 +83,41 @@ def _contour_mask(contour: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
     return mask
 
 
+def _unletterbox(mask: np.ndarray, orig_hw: tuple[int, int]) -> np.ndarray:
+    """
+    Wycina z maski paski dopelnienia (letterbox) dodane przez YOLO.
+    Obraz 1280x720 trafia do sieci jako 640x360 dopelnione do 640x384
+    (PyTorch) albo 640x640 (NCNN). Bez wyciecia paskow powiekszenie maski
+    do 1280x720 splaszczalo swinie w pionie (~6% pola, NCNN ~44%).
+    """
+    mh, mw = mask.shape[:2]
+    h0, w0 = orig_hw
+    gain = min(mh / h0, mw / w0)
+    pad_w, pad_h = (mw - w0 * gain) / 2.0, (mh - h0 * gain) / 2.0
+    top, left = int(round(pad_h - 0.1)), int(round(pad_w - 0.1))
+    bottom, right = int(round(pad_h + 0.1)), int(round(pad_w + 0.1))
+    return mask[top:mh - bottom, left:mw - right]
+
+
 # ── Segmentacja YOLO ───────────────────────────────────────────────────────
 
-def segment_pigs_yolo(image: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+def segment_pigs_yolo(image: np.ndarray) -> list[np.ndarray]:
     """
-    Zwraca liste (contour, maska_binarna) dla kazdej swini wykrytej przez YOLO.
-    Jesli brak detekcji — pusta lista.
+    Zwraca liste konturow (w pikselach obrazu wejsciowego) dla kazdej swini
+    wykrytej przez YOLO. Jesli brak detekcji — pusta lista.
     """
     model = _get_model()
     h, w = image.shape[:2]
-    results = model(image, verbose=False, conf=YOLO_CONF)[0]
+    results = model(image, verbose=False, conf=YOLO_CONF, imgsz=YOLO_IMGSZ)[0]
 
-    pigs: list[tuple[np.ndarray, np.ndarray]] = []
+    pigs: list[np.ndarray] = []
     if results.masks is None:
         return pigs
 
     for mask_tensor in results.masks.data:
-        # maska float32 [0..1] w rozmiarze wyjsciowym modelu
-        mask_f = mask_tensor.cpu().numpy()
-        mask_u8 = (mask_f * 255).astype(np.uint8)
+        # maska float32 [0..1] w rozmiarze wyjsciowym modelu -> rozmiar obrazu
+        mask_u8 = (mask_tensor.cpu().numpy() * 255).astype(np.uint8)
+        mask_u8 = _unletterbox(mask_u8, (h, w))
         mask_u8 = cv2.resize(mask_u8, (w, h), interpolation=cv2.INTER_LINEAR)
         _, mask_bin = cv2.threshold(mask_u8, 127, 255, cv2.THRESH_BINARY)
 
@@ -88,45 +127,52 @@ def segment_pigs_yolo(image: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
         cnt = max(contours, key=cv2.contourArea)
         if cv2.contourArea(cnt) < MIN_CONTOUR_AREA_PX:
             continue
-        pigs.append((cnt, _contour_mask(cnt, image.shape)))
+        pigs.append(cnt)
 
     return pigs
 
 
 # ── Fallback Otsu ──────────────────────────────────────────────────────────
 
-def segment_pigs_otsu(image: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Prosta segmentacja Otsu — zwraca liste (contour, maska) dla kazdego jasnego obiektu."""
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (11, 11), 0)
+def segment_pigs_otsu(image: np.ndarray) -> list[np.ndarray]:
+    """Prosta segmentacja Otsu (na obrazie pomniejszonym do OTSU_WIDTH) — najwiekszy jasny obiekt."""
+    h, w = image.shape[:2]
+    f = min(1.0, OTSU_WIDTH / float(w))
+    small = cv2.resize(image, (int(w * f), int(h * f)), interpolation=cv2.INTER_AREA) if f < 1.0 else image
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    k_blur = max(3, int(round(11 * f)) | 1)
+    blurred = cv2.GaussianBlur(gray, (k_blur, k_blur), 0)
     _, binary = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    k = max(3, int(round(15 * f)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
     contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    valid = [c for c in contours if cv2.contourArea(c) > MIN_CONTOUR_AREA_PX]
+    min_area = MIN_CONTOUR_AREA_PX * f * f
+    valid = [c for c in contours if cv2.contourArea(c) > min_area]
     if not valid:
         return []
-    # Tylko najwiekszy kontur (pojedyncza swinia)
+    # Tylko najwiekszy kontur (pojedyncza swinia), z powrotem w skali obrazu
     best = max(valid, key=cv2.contourArea)
-    return [(best, _contour_mask(best, image.shape))]
+    return [np.round(best.astype(np.float32) / f).astype(np.int32)]
 
 
 # ── Pomiary PCA ────────────────────────────────────────────────────────────
 
-def measure_pig(contour: np.ndarray, mask: np.ndarray, scale: float) -> dict | None:
-    """Oblicza dlugosc/szerokosc/pole metodą PCA na pikselach maski."""
-    pixel_area = scale * scale
-    area_cm2 = float(cv2.contourArea(contour)) * pixel_area
+def measure_pig(contour: np.ndarray, scale: float) -> dict | None:
+    """
+    Dlugosc/szerokosc/pole metoda PCA wypelnionego konturu.
 
-    ys, xs = np.nonzero(mask)
-    if len(xs) < 50:
+    Kowariancja liczona z momentow centralnych konturu (cv2.moments) — to te
+    same wartosci co PCA na wszystkich pikselach maski, ale bez budowania
+    maski i bez setek tysiecy punktow.
+    """
+    mo = cv2.moments(contour)
+    area_px = mo["m00"]
+    if area_px < 50:
         return None
-
-    points = np.column_stack([xs, ys]).astype(np.float64)
-    mean = points.mean(axis=0)
-    centered = points - mean
-    cov = np.cov(centered, rowvar=False, bias=True)
+    mean = np.array([mo["m10"] / area_px, mo["m01"] / area_px])
+    cov = np.array([[mo["mu20"], mo["mu11"]], [mo["mu11"], mo["mu02"]]]) / area_px
     eigenvalues, eigenvectors = np.linalg.eigh(cov)
     idx = np.argsort(eigenvalues)[::-1]
     eigenvalues = eigenvalues[idx]
@@ -134,8 +180,6 @@ def measure_pig(contour: np.ndarray, mask: np.ndarray, scale: float) -> dict | N
 
     length_px = 4.0 * np.sqrt(max(0.0, eigenvalues[0]))
     width_px  = 4.0 * np.sqrt(max(0.0, eigenvalues[1]))
-    length_cm = length_px * scale
-    width_cm  = width_px  * scale
 
     axis_vec = eigenvectors[:, 0]
     half = length_px / 2.0
@@ -147,9 +191,9 @@ def measure_pig(contour: np.ndarray, mask: np.ndarray, scale: float) -> dict | N
     w2 = (int(mean[0] + perp[0] * hw), int(mean[1] + perp[1] * hw))
 
     return {
-        "area_cm2":  round(area_cm2, 1),
-        "length_cm": round(length_cm, 1),
-        "width_cm":  round(width_cm, 1),
+        "area_cm2":  round(float(area_px) * scale * scale, 1),
+        "length_cm": round(float(length_px * scale), 1),
+        "width_cm":  round(float(width_px * scale), 1),
         "center":    (int(mean[0]), int(mean[1])),
         "axis_p1": p1, "axis_p2": p2,
         "width_p1": w1, "width_p2": w2,
@@ -173,8 +217,8 @@ def detect_pigs(image: np.ndarray, scale: float) -> tuple[list[dict], str]:
         source = "otsu"
 
     measurements = []
-    for cnt, mask in pigs_raw:
-        m = measure_pig(cnt, mask, scale)
+    for cnt in pigs_raw:
+        m = measure_pig(cnt, scale)
         if m is not None:
             measurements.append(m)
 

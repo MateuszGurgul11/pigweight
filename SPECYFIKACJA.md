@@ -93,8 +93,8 @@ Pole `source` w wynikach mówi, która metoda zadziałała (`yolo` / `otsu`).
 
 | Metoda (`method`) | Wzór | Bieżący współczynnik |
 |---|---|---|
-| `area` (domyślna, aktywna) | `kg = coeff_area × A` | 0,02173 kg/cm² (świnia 100 kg ≈ 4600 cm² grzbietu) |
-| `volume` | `kg = coeff_volume × L × W²` | 0,0003168 |
+| `area` (domyślna, aktywna) | `kg = coeff_area × A` | 0,02037 kg/cm² (świnia 100 kg ≈ 4900 cm² grzbietu); przed poprawką letterboxu 0,02173 |
+| `volume` | `kg = coeff_volume × L × W²` | 0,00028054 (wcześniej 0,0003168) |
 | `combined` | średnia obu | — |
 
 Współczynniki wyznacza się empirycznie ze świni o znanej wadze: `coeff = waga / pomiar` (pkt 6.2).
@@ -128,7 +128,7 @@ Plik wideo w pętli, bez głębi — używana jest zapisana skala z `calibration
 - **CALIBRATING** — z każdej klatki głębi liczona jest odległość do podłogi (`estimate_floor_cm`: 95. percentyl głębi, potem mediana pikseli w oknie ±5 cm — świnia, będąca bliżej kamery, nie zaburza wyniku). Po 1 s mediana próbek daje nową wysokość `H`, a skala = `H / fx` (fx z fabrycznej kalibracji OAK-D dla 1280×720). Nowa wartość jest **odrzucana**, jeśli wypada poza 50–400 cm lub różni się o > 25% od zapisanej (wtedy trzeba ponownie uruchomić `kalibracja.py`). Poprawna jest zapisywana do `calibration.json` razem z `fx_px` i `ref_width_px = 1280`. Już w tej fazie działa detekcja i wygładzacz.
 - **MEASURING** — każda wygładzona waga trafia do listy sesji.
 - **Przerwanie** (`SIGUSR2`, włącznik → O) — z każdego stanu powrót do IDLE bez wyniku.
-- **RESULT** — statystyki: n, średnia, mediana, min, max, odch. std. Na ekranie wyświetlana jest **średnia**; pełne podsumowanie trafia do konsoli/journala. Wyniki nie są nigdzie zapisywane.
+- **RESULT** — statystyki: n, średnia, mediana, min, max, odch. std. Na ekranie wyświetlana jest **mediana** (odporna na pojedyncze klatki z uciętą lub sklejoną świnią); pełne podsumowanie trafia do konsoli/journala. Wyniki nie są nigdzie zapisywane.
 
 Współczynniki wagi są wczytywane na nowo przy każdym starcie sesji, więc ewentualna edycja `weight_coeff.json` działa bez restartu.
 
@@ -166,7 +166,18 @@ Przycisk zasilania (jeśli nadal podłączony) idzie do złącza **PWR (J2)** Pi
 - Dolny pasek 110 px: **WYS.** (odległość kamery od podłogi z głębi), **WAGA** (kg), status fazy (`kalibr. Ns`, `pomiar Ns`, `brak pomiaru`).
 - Zmienne środowiskowe: `PIGWEIGHT_FULLSCREEN=0` wyłącza pełny ekran; `PIGWEIGHT_ROTATE=90|180|270` obraca całe płótno, gdy system zostaje w poziomie.
 
-### 5.6 Odporność na błędy
+### 5.6 Wydajność
+
+- **Model ładowany przy starcie** (`warmup_model()` → `detector.warmup()`): import biblioteki, wczytanie wag i pierwsza, najwolniejsza inferencja dzieją się przed uruchomieniem kamery, z komunikatem „Ladowanie modelu…”. Wcześniej działo się to przy pierwszym naciśnięciu spustu i zamrażało ekran na tyle, że przepadała cała kalibracja i pomiar.
+- **Sieć w osobnym wątku** (`DetectionWorker`): pętla kamery tylko podaje najnowszą klatkę i odbiera gotowe wyniki, więc podgląd i odczyt kolejek DepthAI nie stają podczas inferencji. Klatki, które przyjdą, gdy sieć liczy, są pomijane. Wyniki starej sekwencji są odrzucane (numer `seq`).
+- **Sieć liczy tylko w fazie pomiaru**, nie podczas kalibracji (kalibracja potrzebuje wyłącznie głębi).
+- **Minimalna liczba wyników**: pomiar trwa co najmniej 3 s, a jeśli sieć zdążyła dać mniej niż 5 wyników, jest przedłużany do maks. 8 s.
+- **PCA z momentów konturu** (`cv2.moments`) zamiast z pikseli maski: te same wartości, ~0,03 ms zamiast ~10 ms.
+- **Głębia próbkowana co 4. piksel** przy pomiarze podłogi.
+- **Model NCNN** (opcjonalny): jeśli istnieje `models/pig_seg_best_ncnn_model/`, `detector.py` używa go zamiast `.pt`. Na Macu ~1,8× szybciej, na CPU ARM zwykle więcej. Eksport: `.venv/bin/yolo export model=models/pig_seg_best.pt format=ncnn imgsz=640`.
+- **Poprawka letterboxu masek**: sieć dostaje obraz 16:9 dopełniony paskami (640×384 w PyTorch, 640×640 w NCNN). Paski są teraz wycinane z maski przed powiększeniem do rozmiaru klatki; wcześniej świnia była spłaszczana w pionie o ~6,7% pola. Współczynniki w `weight_coeff.json` przeliczono (÷1,0667), więc masy są takie same jak przy kalibracji webowej (stare wartości zostały w pliku jako `*_kalibracja_webowa`).
+
+### 5.7 Odporność na błędy
 
 - **Błąd w klatce** (YOLO, pomiar, rysowanie): `safe_update()` łapie wyjątek, przerywa ważenie (pasek: „brak pomiaru”), program działa dalej. Traceback w logu, najwyżej raz na 10 s.
 - **Błąd kamery / pipeline** (odłączona OAK-D, brak urządzenia, zatrzymany pipeline): `main()` loguje traceback, pokazuje na monitorze „BLAD … restart za N s” i po 5 s startuje kamerę od nowa w tym samym procesie.
@@ -174,7 +185,7 @@ Przycisk zasilania (jeśli nadal podłączony) idzie do złącza **PWR (J2)** Pi
 - `przyciski.py`: wyjątek w obsłudze przycisku jest logowany, kolejne naciśnięcia działają; usługa ma `Restart=always`.
 - Gdzie szukać błędu: `live_autostart.log` (linie `!!! BLAD`, `live.py padl`), `journalctl --user -u przyciski -b`.
 
-### 5.7 Start kamery
+### 5.8 Start kamery
 
 `wait_for_oak` odpytuje `dai.Device.getAllAvailableDevices()` co 3 s do 180 s (USB po starcie systemu bywa gotowe później). Komunikaty błędów podpowiadają instalację reguł udev (`check/install_oak_udev.sh`, vendor `03e7`).
 
@@ -199,7 +210,7 @@ Przy 131 cm kamera widzi ok. 173 × 97 cm podłogi, 1 px ≈ 0,9 mm (przy 1920 p
 
 ### 6.2 Waga — stałe współczynniki
 
-Współczynniki w `weight_coeff.json` zostały ustalone wcześniej w aplikacji webowej (2026-05-11) na świni o znanej wadze i są używane bez zmian: metoda `area`, `coeff_area = 0,02173165`, `coeff_volume = 0,0003168`. `live.py` tylko je czyta.
+Współczynniki w `weight_coeff.json` zostały ustalone w aplikacji webowej (2026-05-11) na świni o znanej wadze: `coeff_area = 0,02173165`, `coeff_volume = 0,0003168`. Po poprawce letterboxu masek (pkt 5.6) przeliczono je na `coeff_area = 0,02037235`, `coeff_volume = 0,00028054`, tak żeby szacowane masy były takie same jak przy kalibracji webowej. `live.py` tylko je czyta.
 
 Gdyby kiedyś trzeba je było zmienić: `coeff_area = znana_waga / A`, gdzie `A` to pole wypisywane przez `live.py` w konsoli (`A=…cm2`), i wpisać wynik do `weight_coeff.json`.
 

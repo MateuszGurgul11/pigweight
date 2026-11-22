@@ -1,6 +1,9 @@
 {
-  "coeff_volume": 0.0003168,
-  "coeff_area": 0.02173165,
+  "coeff_volume": 0.00028054,
+  "coeff_area": 0.02037235,
   "method": "area",
-  "timestamp": "2026-05-11T23:32:31"
+  "timestamp": "2026-11-22T14:14:24",
+  "note": "Przeliczone po poprawce letterboxu masek YOLO (pole x1.0667) - masy bez zmian wzgledem kalibracji webowej z 2026-05-11",
+  "coeff_area_kalibracja_webowa": 0.02173165,
+  "coeff_volume_kalibracja_webowa": 0.0003168
 }
