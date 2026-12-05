@@ -8,6 +8,8 @@ Bez ILI9341 SPI — rysowanie OpenCV.
 """
 from __future__ import annotations
 
+import os
+
 import cv2
 import numpy as np
 
@@ -17,6 +19,12 @@ SCREEN_H = 1024
 
 # Waski pasek statusu na dole
 BAR_H = 110
+
+# Podglad bez lustrzanego odbicia (po obrocie o 90°). PIGWEIGHT_MIRROR:
+#   h (domyslnie) — odbicie w poziomie, v — w pionie, 0 — bez odbicia.
+# Dotyczy tylko ekranu — pomiar liczony jest na oryginalnej klatce.
+_MIRROR = os.environ.get("PIGWEIGHT_MIRROR", "h").lower()
+MIRROR_FLIP_CODE = {"h": 1, "1": 1, "v": 0}.get(_MIRROR)  # None = bez odbicia
 CAM_H = SCREEN_H - BAR_H
 
 # Kolory BGR
@@ -131,6 +139,8 @@ def compose_portrait(
         kg = float(result.get("median", result.get("mean", 0.0)))
 
     rotated = rotate_camera_90(camera_frame)
+    if MIRROR_FLIP_CODE is not None:
+        rotated = cv2.flip(rotated, MIRROR_FLIP_CODE)
     top = fit_camera(rotated)
     bar = render_bar(
         height_cm=height_cm,

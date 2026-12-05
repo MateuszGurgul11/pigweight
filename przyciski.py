@@ -41,6 +41,12 @@ EKRAN = None
 # Ponawianie gaszenia ekranu, gdy pulpit jeszcze nie wstal (start z wlacznikiem na O)
 EKRAN_PROBY = 24
 EKRAN_ODSTEP_S = 5.0
+
+# Spust: krotki filtr drgan, bo przy szybkim / plytkim kliknieciu styk bywa
+# zwarty tylko 14-25 ms (test 2026-12-05: filtr 50 ms gubil 2 z 10 nacisniec).
+# Drgania styku nie wywoluja podwojnego startu dzieki blokadzie SPUST_BLOKADA_S.
+SPUST_BOUNCE_S = 0.01
+SPUST_BLOKADA_S = 1.0
 # --------------------------------------------
 
 # Dostep do ekranu (Wayland) takze gdy skrypt startuje jako usluga.
@@ -50,6 +56,7 @@ os.environ.setdefault("WAYLAND_DISPLAY", "wayland-0")
 GOVERNOR = "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
 
 uspiony = False
+ostatni_spust = 0.0
 ekran_wylaczony = None   # nazwa wyjscia zgaszonego przez usyp() (do obudz())
 lock = threading.RLock()
 
@@ -176,6 +183,12 @@ def obudz():
 
 
 def pomiar():
+    global ostatni_spust
+    teraz = time.monotonic()
+    if teraz - ostatni_spust < SPUST_BLOKADA_S:
+        log("SPUST: pominiety (drganie styku / ponowne nacisniecie < 1 s)")
+        return
+    ostatni_spust = teraz
     if uspiony:
         log("SPUST: pominiety (urzadzenie uspione)")
         return
@@ -198,7 +211,7 @@ def main():
     log(f"Start. Ekran: {EKRAN or 'auto (wlr-randr)'}, governor: {GOVERNOR_NORMALNY}")
 
     wlacznik = Button(PIN_WLACZNIK, pull_up=True, bounce_time=0.1)
-    spust = Button(PIN_SPUST, pull_up=True, bounce_time=0.05)
+    spust = Button(PIN_SPUST, pull_up=True, bounce_time=SPUST_BOUNCE_S)
 
     wlacznik.when_pressed = bezpiecznie(obudz)    # styk zwarty   = pozycja I
     wlacznik.when_released = bezpiecznie(usyp)    # styk rozwarty = pozycja O
