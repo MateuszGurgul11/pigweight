@@ -21,11 +21,12 @@ SCREEN_H = 1024
 BAR_H = 110
 
 # Podglad bez lustrzanego odbicia (po obrocie o 90°). PIGWEIGHT_MIRROR:
-#   v (domyslnie) — odbicie w pionie, h — w poziomie, 0 — bez odbicia.
-# Test 2026-12-05: obraz byl odwrocony gora-dol (droga nad samochodem) -> v.
+#   hv (domyslnie) — oba odbicia, v — w pionie, h — w poziomie, 0 — bez odbicia.
+# Test 2026-12-05: odwrocony gora-dol (droga nad samochodem) -> v,
+# po nim nadal lustrzany lewo-prawo -> hv.
 # Dotyczy tylko ekranu — pomiar liczony jest na oryginalnej klatce.
-_MIRROR = os.environ.get("PIGWEIGHT_MIRROR", "v").lower()
-MIRROR_FLIP_CODE = {"h": 1, "1": 1, "v": 0}.get(_MIRROR)  # None = bez odbicia
+_MIRROR = os.environ.get("PIGWEIGHT_MIRROR", "hv").lower()
+MIRROR_FLIP_CODE = {"h": 1, "1": 1, "v": 0, "hv": -1, "vh": -1}.get(_MIRROR)  # None = bez odbicia
 CAM_H = SCREEN_H - BAR_H
 
 # Kolory BGR
